@@ -8,9 +8,8 @@ to skip no-op re-renders.
 
 Staged uploads live next to it in ``data/queue/uploads/<id><suffix>`` and are
 deleted once an item reaches ``done`` (kept on ``error``/``cancelled`` so the
-item can be retried).  Follows the same hardening conventions as history.py:
-module logger, 12-hex ids, containment-validated paths, corrupted state files
-are logged and rebuilt instead of crashing the app.
+item can be retried). An incomplete snapshot cannot prove an upload is
+disposable. Only the normal task lifecycle removes staged files.
 """
 import json
 import logging
@@ -54,6 +53,7 @@ class QueueStore:
         self.uploads_dir = self.root / "uploads"
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         self._file = self.root / "queue.json"
+        self._preserve_snapshot = False
         self._lock = threading.Lock()
         self._state: dict = {"version": 0, "paused": False, "items": []}
         self._load()
@@ -61,78 +61,76 @@ class QueueStore:
     # persistence
 
     def _load(self) -> None:
-        """Load state from disk; corruption is logged, never fatal.
+        """Recover valid jobs without sweeping uploads or overwriting a damaged snapshot."""
+        try:
+            if self._file.stat().st_size > MAX_QUEUE_FILE_BYTES:
+                raise ValueError("queue.json exceeds size ceiling")
+            data = json.loads(self._file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                raise ValueError("queue.json must contain an items list")
+            items = [
+                it for it in data["items"]
+                if isinstance(it, dict)
+                and isinstance(it.get("id"), str)
+                and _VALID_ID.fullmatch(it["id"])
+                and isinstance(it.get("status"), str)
+                and it["status"] in STATUSES
+                and (it.get("staged_name") is None or isinstance(it["staged_name"], str))
+            ]
+            self._state = {
+                "version": int(data.get("version", 0)),
+                "paused": bool(data.get("paused", False)),
+                "items": items,
+            }
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as e:
+            self._preserve_snapshot = True
+            logger.warning("Queue unreadable (%s); retaining queue.json and uploads", e)
+            return
+        skipped = len(data["items"]) - len(items)
+        if skipped:
+            self._preserve_snapshot = True
+            logger.warning("Skipped %d invalid queue entries; retaining snapshot and uploads", skipped)
 
-        Crash recovery: items left in ``running`` by a previous process are
-        reset to ``queued`` so they re-run (the transcription never reached
-        history, so nothing is duplicated). Orphan staged files (no matching
-        item) are removed.
-        """
-        if self._file.exists():
-            try:
-                if self._file.stat().st_size > MAX_QUEUE_FILE_BYTES:
-                    raise ValueError("queue.json exceeds size ceiling")
-                data = json.loads(self._file.read_text(encoding="utf-8"))
-                items = [
-                    it for it in data.get("items", [])
-                    if isinstance(it, dict)
-                    and isinstance(it.get("id"), str)
-                    and _VALID_ID.fullmatch(it["id"])
-                    and it.get("status") in STATUSES
-                ]
-                self._state = {
-                    "version": int(data.get("version", 0)),
-                    "paused": bool(data.get("paused", False)),
-                    "items": items,
-                }
-            except Exception as e:
-                logger.warning("Queue state unreadable (%s); starting empty", e)
-                self._state = {"version": 0, "paused": False, "items": []}
-
-        recovered = 0
-        for it in self._state["items"]:
+        recovered = stale_claims = 0
+        for it in items:
             if it.get("status") == "running":
                 it["status"] = "queued"
                 it["error"] = None
                 recovered += 1
-        if recovered:
-            logger.info("Queue recovery: reset %d running item(s) to queued", recovered)
-
-        # A save claim is owned by the process that took it.  The previous
-        # process is gone after a restart, so a persisted "saving" marker can
-        # never be valid here — leaving it would wedge every later save with
-        # "already in progress".  Reconcile re-derives the real capability
-        # flags from the recoverable payload.
-        stale_claims = 0
-        for it in self._state["items"]:
+            # Claims belong to the previous process. Reconciliation restores
+            # retry capabilities only if the payload is actually readable.
             if it.get("persistence_state") == "saving":
                 it["persistence_state"] = "failed"
                 it["temporary_result_available"] = False
                 it["can_retry_save"] = False
                 stale_claims += 1
+        if recovered:
+            logger.info("Queue recovery: reset %d running item(s) to queued", recovered)
         if stale_claims:
             logger.info("Queue recovery: released %d stale save claim(s)", stale_claims)
 
-        # Remove staged files that no longer belong to any item.
-        known = {it.get("staged_name") for it in self._state["items"]}
-        for p in self.uploads_dir.iterdir():
-            if p.is_file() and p.name not in known:
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-
-        with self._lock:
+        if (recovered or stale_claims) and not self._preserve_snapshot:
             self._save_locked()
 
     def _save_locked(self) -> None:
         """Atomic write: temp file in the same dir + os.replace."""
-        self._state["version"] = int(self._state.get("version", 0)) + 1
+        self._state["version"] += 1
         tmp = self._file.with_suffix(".json.tmp")
         tmp.write_text(
             json.dumps(self._state, ensure_ascii=False, indent=1),
             encoding="utf-8",
         )
+        if self._preserve_snapshot:
+            # Delay archival until a replacement is ready. Never discard the
+            # original if the directory cannot be written or the rename fails.
+            backup = self.root / f"queue.{_new_id()}.unreadable"
+            if not self._file.is_file():
+                raise OSError("Cannot archive queue.json")
+            self._file.rename(backup)
+            self._preserve_snapshot = False
+            logger.warning("Preserved original queue as %s", backup.name)
         os.replace(tmp, self._file)
 
     # helpers
@@ -282,8 +280,15 @@ class QueueStore:
             "summary_error": None,
         }
         with self._lock:
+            previous_version = self._state["version"]
             self._state["items"].append(item)
-            self._save_locked()
+            try:
+                self._save_locked()
+            except Exception:
+                # A rejected enqueue must not be picked up by the worker.
+                self._state["items"].pop()
+                self._state["version"] = previous_version
+                raise
         return dict(item)
 
     def begin_attempt(self, qid: str) -> dict | None:
