@@ -426,11 +426,3 @@ def extract_audio_to_mp3(src: Path, dst: Path, target_bitrate: int) -> Path:
     ]
     subprocess.run(cmd, check=True, capture_output=True, timeout=600)
     return dst
-
-
-def safe_cache_stem(filename: str) -> str:
-    """Sanitize a filename into a cache-key stem (alnum/._-, max 80 chars)."""
-    stem = Path(filename).stem or "input"
-    stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem)
-    stem = stem.strip("._") or "input"
-    return stem[:80]

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import logging
 import threading
 import time
 import wave
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from pathlib import Path
@@ -34,7 +36,6 @@ from .audio_chunk import (
     probe_audio_bitrate,
     is_video_file,
     extract_audio_to_mp3,
-    safe_cache_stem,
     FFmpegMissingError,
 )
 from .resegment import resegment_words
@@ -372,7 +373,9 @@ class _UploadTooLarge(Exception):
     """Raised by the streaming uploader when a body exceeds the cap."""
 
 
-async def _stream_upload_to(file: UploadFile, dest: Path, max_bytes: int) -> int:
+async def _stream_upload_to(
+    file: UploadFile, dest: Path, max_bytes: int, *, on_chunk: Callable[[bytes], None] | None = None,
+) -> int:
     """Stream an UploadFile to ``dest`` in fixed chunks, returning the byte
     size and aborting with _UploadTooLarge if ``max_bytes`` is exceeded.
 
@@ -395,6 +398,8 @@ async def _stream_upload_to(file: UploadFile, dest: Path, max_bytes: int) -> int
             if written > max_bytes:
                 raise _UploadTooLarge()
             fh.write(chunk)
+            if on_chunk is not None:
+                on_chunk(chunk)
     return written
 
 
@@ -1400,8 +1405,13 @@ async def transcribe(
     # Stream the upload straight to disk in 1 MiB chunks — the body is never
     # held as a single in-memory bytes object, so a large upload cannot OOM
     # the process. Oversize uploads are rejected with 413 before any work.
+    # Video detection happens after streaming. Hash the exact bytes we will
+    # probe, including for queue references whose source may have changed.
+    source_hash = hashlib.sha256()
     try:
-        upload_size = await _stream_upload_to(file, src_path, MAX_UPLOAD_BYTES)
+        upload_size = await _stream_upload_to(
+            file, src_path, MAX_UPLOAD_BYTES, on_chunk=source_hash.update,
+        )
     except _UploadTooLarge:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         set_job("idle")
@@ -1446,7 +1456,8 @@ async def transcribe(
         try:
             if await asyncio.to_thread(is_video_file, src_path):
                 stats["source_was_video"] = True
-                cache_name = f"{safe_cache_stem(file.filename or 'input')}__{upload_size}.mp3"
+                # Legacy name__size files remain playable via their history records.
+                cache_name = f"sha256-{source_hash.hexdigest()}.mp3"
                 mp3_path = AUDIO_CACHE_DIR / cache_name
                 if mp3_path.exists() and mp3_path.stat().st_size > 0:
                     logger.info("Reusing cached mp3 for %s: %s", file.filename, cache_name)
