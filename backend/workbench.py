@@ -6,17 +6,20 @@ against a user-approved root here. Config lives in ``data/workbench.json``
 and follows queue_store.py's hardening conventions: atomic writes, size
 ceiling, corrupted state rebuilt instead of crashing.
 """
+import base64
 import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import threading
 import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Body, Query
+from fastapi import APIRouter, Body, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import export_formats
@@ -35,6 +38,23 @@ _C0 = re.compile(r"[\x00-\x1f\x7f]")
 
 store: "WorkbenchStore | None" = None
 _suffixes: set[str] = set()
+_folder_picker_lock = threading.Lock()
+_FOLDER_PICKER_SCRIPT = """
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+try {
+    $dialog.Description = '选择要批准的文件夹'
+    $dialog.ShowNewFolderButton = $false
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::Write($dialog.SelectedPath)
+    }
+} finally {
+    $dialog.Dispose()
+}
+"""
 
 
 def init(*, data_dir: Path, allowed_suffixes: set[str]) -> None:
@@ -379,6 +399,31 @@ def auto_export(item: dict, resp: dict, history_id: str | None, *, force: bool =
 
 
 # endpoints
+
+
+@router.post("/api/workbench/pick-folder")
+def workbench_pick_folder(request: Request):
+    loopback = {"127.0.0.1", "::1", "localhost"}
+    if request.url.hostname not in loopback or not request.client or request.client.host not in loopback:
+        return JSONResponse({"error": "folder_picker_local_only"}, status_code=403)
+    if sys.platform != "win32":
+        return JSONResponse({"error": "folder_picker_unavailable"}, status_code=501)
+    if not _folder_picker_lock.acquire(blocking=False):
+        return JSONResponse({"error": "folder_picker_busy"}, status_code=409)
+    try:
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        command = base64.b64encode(_FOLDER_PICKER_SCRIPT.encode("utf-16-le")).decode("ascii")
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", command],
+            stdin=subprocess.DEVNULL, capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW, check=True,
+        )
+        return {"path": result.stdout.decode("utf-8") or None}
+    except (KeyError, OSError, UnicodeError, subprocess.CalledProcessError):
+        logger.exception("Could not open the Windows folder picker")
+        return JSONResponse({"error": "folder_picker_failed"}, status_code=500)
+    finally:
+        _folder_picker_lock.release()
 
 
 @router.get("/api/workbench/config")

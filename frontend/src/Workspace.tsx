@@ -5,10 +5,11 @@ import {
   deleteHistory, fetchQueue, shutdownApp, pauseQueue, reorderQueue, resumeQueue, retryQueueItem, retryQueueSave,
   updateHistoryView,
   addWorkbenchRoot, enqueueReference, fetchWorkbenchConfig, reexportQueueItem,
-  removeWorkbenchRoot, scanWorkbenchRoot, updateWorkbenchConfig,
+  pickWorkbenchFolder, removeWorkbenchRoot, scanWorkbenchRoot, updateWorkbenchConfig,
   fetchSummaryState, fetchSummaryModels, startBatchSummary, retryItemSummary,
   reexportBatch,
 } from "./api";
+import { IconEllipsis, IconFolder } from "./components/icons";
 import { useJobStatus } from "./hooks/useJobStatus";
 import { useQueue } from "./hooks/useQueue";
 import { useReadiness, phaseLabel } from "./hooks/useReadiness";
@@ -147,6 +148,10 @@ const BACKEND_TEXT: Record<string, string> = {
   "not_found": "记录不存在",
   "conflict": "操作与当前状态冲突，请刷新后重试",
   "unavailable": "当前不可用",
+  "folder_picker_local_only": "文件夹选择仅支持本机 Windows，请手动输入路径",
+  "folder_picker_unavailable": "文件夹选择仅支持本机 Windows，请手动输入路径",
+  "folder_picker_busy": "文件夹选择窗口已打开",
+  "folder_picker_failed": "无法打开文件夹选择窗口，请手动输入路径",
   "gone": "原始文件已不存在，请重新添加",
   "staged file no longer exists; re-enqueue it": "原始文件已不存在，请重新添加",
   "only failed/cancelled items can be retried": "只有失败或已取消的任务可以重新转写",
@@ -340,6 +345,7 @@ export default function Workspace() {
   // ---- workbench mode (folder-driven batch pipeline) --------------------
   const [wbConfig, setWbConfig] = useState<WorkbenchConfig | null>(null);
   const [wbRootInput, setWbRootInput] = useState("");
+  const [wbPickingFolder, setWbPickingFolder] = useState(false);
   const [wbExportInput, setWbExportInput] = useState("");
   const [wbScanRoot, setWbScanRoot] = useState("");
   const [wbScan, setWbScan] = useState<WorkbenchScanItem[]>([]);
@@ -757,6 +763,24 @@ export default function Workspace() {
     batch: wbBatchName.trim() || "批次",
     id: "abcd1234",
   });
+
+  async function wbPickFolder() {
+    if (wbBusy || wbPickingFolder) return;
+    setWbPickingFolder(true);
+    setWbError("");
+    try {
+      const res = await pickWorkbenchFolder();
+      if (isApiError(res)) {
+        setWbError(statusMessage(res.error));
+      } else if (res.path !== null) {
+        setWbRootInput(res.path);
+      }
+    } catch {
+      setWbError(statusMessage("folder_picker_failed"));
+    } finally {
+      setWbPickingFolder(false);
+    }
+  }
 
   async function wbAddRoot() {
     const path = wbRootInput.trim();
@@ -1474,7 +1498,7 @@ export default function Workspace() {
         <div className="asr-machine"><b>{dateOf(new Date().toISOString())}</b><span><i />本地运行</span></div>
         <button className="asr-brand" onClick={() => navigate("library", null)} aria-label="Qwen ASR 结果库"><span>Qwen ASR</span></button>
         <button className="asr-button asr-new" onClick={() => openImport()}><span>新建转写</span><b>＋</b></button>
-        <div className="asr-more-wrap"><button className="asr-more" aria-label="更多设置" aria-expanded={moreOpen} onClick={() => setMoreOpen((open) => !open)}>•••</button>
+        <div className="asr-more-wrap"><button className="asr-more" aria-label="更多设置" aria-expanded={moreOpen} onClick={() => setMoreOpen((open) => !open)}><IconEllipsis /></button>
           {moreOpen && <div className="asr-popover" role="menu"><button role="menuitem" onClick={() => { setSettingsOpen(true); setMoreOpen(false); }}>模型与存储</button><button role="menuitem" onClick={() => { refreshBatches(); refreshCache(); results.reload(); setMoreOpen(false); }}>刷新状态</button><button role="menuitem" disabled={exiting} onClick={() => void exitApp()}>退出应用</button><p>{health?.current_model || "模型状态读取中"}<small>{statusMessage(health?.aligner_status) || "对齐器状态未知"}</small></p></div>}
         </div>
       </header>
@@ -1567,7 +1591,15 @@ export default function Workspace() {
             <div className="asr-wb-grid">
               <div className="asr-wb-panel">
                 <h3>批准的文件夹</h3>
-                <div className="asr-wb-root-add"><input className="asr-wb-input" value={wbRootInput} onChange={(event) => setWbRootInput(event.target.value)} placeholder="文件夹绝对路径，如 E:\meetings" aria-label="文件夹路径" /><button className="asr-button asr-button-small" disabled={wbBusy || !wbRootInput.trim()} onClick={() => void wbAddRoot()}>批准</button></div>
+                <div className="asr-wb-root-add">
+                  <div className="asr-wb-path-field">
+                    <input className="asr-wb-input" value={wbRootInput} onChange={(event) => setWbRootInput(event.target.value)} readOnly={wbPickingFolder} placeholder="文件夹绝对路径，如 E:\meetings" aria-label="文件夹路径" />
+                    <button type="button" className="asr-wb-folder-picker" aria-disabled={wbBusy || wbPickingFolder} onClick={() => void wbPickFolder()} aria-label="浏览文件夹" title="浏览文件夹">
+                      <IconFolder />
+                    </button>
+                  </div>
+                  <button className="asr-button asr-button-small" disabled={wbBusy || wbPickingFolder || !wbRootInput.trim()} onClick={() => void wbAddRoot()}>批准</button>
+                </div>
                 {wbConfig?.roots.length ? <ul className="asr-wb-roots">{wbConfig.roots.map((root) => <li key={root.id}><button className={"asr-wb-root " + (wbScanRoot === root.id ? "selected" : "")} title={root.path} onClick={() => { setWbScanRoot(root.id); setWbScan([]); setWbSelected(new Set()); }}>{root.label}</button><button className="asr-text-button" onClick={() => void wbRemoveRoot(root.id)}>移除</button></li>)}</ul> : <p className="asr-empty-inline">还没有批准的文件夹。批准后才能扫描与入队；处理只读源文件，不复制。</p>}
               </div>
               <div className="asr-wb-panel">
@@ -1599,7 +1631,10 @@ export default function Workspace() {
             <div className="asr-wb-panel">
               <h3>扫描与顺序转写</h3>
               <div className="asr-wb-scanbar">
-                <select className="asr-wb-input" value={wbScanRoot} onChange={(event) => { setWbScanRoot(event.target.value); setWbScan([]); setWbSelected(new Set()); }} aria-label="选择文件夹">{(wbConfig?.roots ?? []).map((root) => <option key={root.id} value={root.id}>{root.label}</option>)}</select>
+                <select className="asr-wb-input" value={wbScanRoot} onChange={(event) => { setWbScanRoot(event.target.value); setWbScan([]); setWbSelected(new Set()); }} aria-label="选择文件夹">
+                  {!wbConfig?.roots.length && <option value="" disabled>暂无已批准的文件夹</option>}
+                  {(wbConfig?.roots ?? []).map((root) => <option key={root.id} value={root.id}>{root.label}</option>)}
+                </select>
                 <button className="asr-button asr-button-small" disabled={wbBusy || !wbScanRoot} onClick={() => void wbDoScan()}>扫描</button>
                 <input className="asr-wb-input" value={wbBatchName} onChange={(event) => setWbBatchName(event.target.value)} placeholder="批次名（默认文件夹名）" aria-label="批次名" />
                 <label className="asr-check-option"><input type="checkbox" checked={wbAlign} onChange={(event) => setWbAlign(event.target.checked)} />词级对齐</label>

@@ -2,8 +2,7 @@
  *
  * Replaces the mixed Unicode glyphs (＋ ≡ ⤓ ▤ ☰ ✕ ▶ ⠿ ⧗ ↻ ♪) whose rendering
  * depended on the system font and differed between the browser and WebView2.
- * Every icon renders stroke-only (fill inherits `none` from the shared Svg)
- * so weight stays identical across the set. */
+ * Icons share the same stroke weight and inherit `currentColor`. */
 
 interface IconProps {
   className?: string;
@@ -33,6 +32,18 @@ export function IconPlus({ className = "w-4 h-4" }: IconProps) {
   return (
     <Svg className={className}>
       <path d="M12 5v14M5 12h14" />
+    </Svg>
+  );
+}
+
+export function IconEllipsis({ className = "w-6 h-6" }: IconProps) {
+  return (
+    <Svg className={className}>
+      <g fill="currentColor" stroke="none">
+        <circle cx="5" cy="12" r="2" />
+        <circle cx="12" cy="12" r="2" />
+        <circle cx="19" cy="12" r="2" />
+      </g>
     </Svg>
   );
 }

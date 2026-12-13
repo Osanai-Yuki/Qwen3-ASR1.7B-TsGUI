@@ -329,6 +329,10 @@ export async function updateWorkbenchConfig(
   return (await res.json()) as WorkbenchConfig | ApiError;
 }
 
+export function pickWorkbenchFolder(): Promise<{ path: string | null } | ApiError> {
+  return getJson<{ path: string | null } | ApiError>("/api/workbench/pick-folder", { method: "POST" });
+}
+
 export async function addWorkbenchRoot(path: string): Promise<{ root: WorkbenchRoot } | ApiError> {
   const res = await fetch("/api/workbench/roots", {
     method: "POST",
