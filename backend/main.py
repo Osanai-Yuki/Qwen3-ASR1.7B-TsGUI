@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import logging
 import threading
 import time
 import wave
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from pathlib import Path
@@ -34,7 +36,6 @@ from .audio_chunk import (
     probe_audio_bitrate,
     is_video_file,
     extract_audio_to_mp3,
-    safe_cache_stem,
     FFmpegMissingError,
 )
 from .resegment import resegment_words
@@ -372,7 +373,9 @@ class _UploadTooLarge(Exception):
     """Raised by the streaming uploader when a body exceeds the cap."""
 
 
-async def _stream_upload_to(file: UploadFile, dest: Path, max_bytes: int) -> int:
+async def _stream_upload_to(
+    file: UploadFile, dest: Path, max_bytes: int, *, on_chunk: Callable[[bytes], None] | None = None,
+) -> int:
     """Stream an UploadFile to ``dest`` in fixed chunks, returning the byte
     size and aborting with _UploadTooLarge if ``max_bytes`` is exceeded.
 
@@ -395,6 +398,8 @@ async def _stream_upload_to(file: UploadFile, dest: Path, max_bytes: int) -> int
             if written > max_bytes:
                 raise _UploadTooLarge()
             fh.write(chunk)
+            if on_chunk is not None:
+                on_chunk(chunk)
     return written
 
 
@@ -435,7 +440,7 @@ def _claim_job() -> bool:
             return False
         if boot_state.get("switching"):
             return False
-        if not boot_state.get("ready"):
+        if not boot_state.get("ready") or summary.busy():
             return False
         job_state["status"] = "preparing"
         job_state["progress"] = 0
@@ -752,40 +757,32 @@ def _scan_summary_models() -> list[dict]:
     ]
 
 
-def _summary_swap_in(model_path: str) -> None:
-    """Swap ASR out for the instruct model; remember what to restore."""
+def _summary_swap_in(model_path: str) -> bool:
+    """Return False without touching the runner if another job owns it."""
     global _SUMMARY_PREV_ASR
     with job_lock:
-        if job_state["status"] in ("preparing", "transcribing", "aligning"):
-            raise RuntimeError("a transcription is in progress")
-        if boot_state.get("switching"):
-            raise RuntimeError("a model switch is in progress")
-        current = runner.current_model
-        match = next((m for m in _scan_asr_models() if m["name"] == current), None)
-        _SUMMARY_PREV_ASR = {
-            "model_path": match["path"] if match else ASR_MODEL,
-            "mmproj": match["mmproj"] if match else ASR_MMPROJ,
-            "name": current,
-        }
+        if (job_state["status"] in ("preparing", "transcribing", "aligning")
+                or boot_state["switching"] or not boot_state["ready"]):
+            return False
+        _SUMMARY_PREV_ASR = {**runner.current_config, "model_name": runner.current_model}
         _set_boot(switching=True, phase="asr_switching", ready=False, error=None)
     _start_asr(model_path=model_path, mmproj_path=None, ctx_size=8192,
                model_name=Path(model_path).stem)
     _set_boot(switching=False, ready=False, phase="summarizing")
+    return True
 
 
 def _summary_swap_out() -> None:
-    prev = _SUMMARY_PREV_ASR or {"model_path": ASR_MODEL, "mmproj": ASR_MMPROJ, "name": None}
-    with job_lock:
-        _set_boot(switching=True, phase="asr_switching", ready=False, error=None)
-    _start_asr(model_path=prev["model_path"], mmproj_path=prev["mmproj"], model_name=prev["name"])
+    global _SUMMARY_PREV_ASR
+    _set_boot(switching=True, phase="asr_switching", ready=False, error=None)
+    try:
+        _start_asr(**_SUMMARY_PREV_ASR)
+    except Exception:
+        _set_boot(switching=False, ready=False, asr_loaded=False, phase="error",
+                  error="ASR load failed; see server logs")
+        raise
+    _SUMMARY_PREV_ASR = None
     _set_boot(switching=False, ready=True, phase="ready", error=None)
-
-
-def _summary_gate(active: bool) -> None:
-    if active:
-        _set_boot(ready=False, phase="summarizing", error=None)
-    else:
-        _set_boot(ready=True, phase="ready", error=None)
 
 
 def _warmup_asr():
@@ -829,6 +826,8 @@ def _warmup_aligner() -> bool:
 
 
 def _boot_sequence():
+    global _SUMMARY_PREV_ASR
+    restore = _SUMMARY_PREV_ASR or {}
     skip_llama = os.environ.get("SKIP_LLAMA", "0") == "1"
 
     # Stale-temp cleanup only reclaims disk space and nothing downstream
@@ -843,18 +842,18 @@ def _boot_sequence():
 
     # Block transcription/model-switch requests until the boot sequence is
     # complete.  This prevents a switch from racing with startup ASR load.
-    _set_boot(phase="starting", switching=True)
+    _set_boot(phase="starting", switching=True, error=None)
 
     # Pre-flight checks fail in milliseconds with a clear message instead
     # of spawning llama-server and waiting out its stderr/timeout path. Only
     # relative file names are exposed (never absolute install paths).
     _set_boot(ffmpeg_ok=shutil.which("ffmpeg") is not None)
     if not skip_llama:
-        required = {
-            "bin/llama-server.exe": runner.bin_path,
-            f"models/asr/{Path(ASR_MODEL).name}": Path(ASR_MODEL),
-            f"models/asr/{Path(ASR_MMPROJ).name}": Path(ASR_MMPROJ),
-        }
+        model = Path(restore.get("model_path", ASR_MODEL))
+        mmproj = restore.get("mmproj_path", ASR_MMPROJ)
+        required = {"bin/llama-server.exe": runner.bin_path, f"models/asr/{model.name}": model}
+        if mmproj:
+            required[f"models/asr/{Path(mmproj).name}"] = Path(mmproj)
         missing = [name for name, p in required.items() if not p.is_file()]
         if missing:
             logger.error("Boot pre-flight failed; missing: %s", ", ".join(missing))
@@ -884,7 +883,7 @@ def _boot_sequence():
     else:
         _set_boot(phase="asr_loading")
         try:
-            _start_asr()
+            _start_asr(**restore)
             _set_boot(asr_loaded=True, phase="asr_warmup")
         except Exception:
             logger.exception("ASR load failed during boot")
@@ -900,6 +899,7 @@ def _boot_sequence():
         except Exception:
             _set_boot(asr_warmup=True, phase="aligner_check")
 
+    _SUMMARY_PREV_ASR = None
     if ALIGNER_BACKEND == "gpu":
         if _is_gpu_backend_ready():
             _set_boot(aligner_loaded=True, aligner_warmup=True, phase="ready",
@@ -930,6 +930,7 @@ def _boot_sequence():
         _set_boot(aligner_loaded=False, aligner_warmup=False, phase="ready",
                   ready=True, switching=False)
 
+    summary.on_asr_ready()
     logger.info("Boot complete — system ready")
 
 
@@ -1099,7 +1100,7 @@ async def models_switch(req: dict = Body(default={})):
             return {"error": "busy", "detail": "a transcription is in progress"}
         if switching:
             return {"error": "busy", "detail": "a model switch is already in progress"}
-        if not_ready:
+        if not_ready or summary.busy():
             return {"error": "busy", "detail": "backend is not ready"}
         _set_boot(switching=True, phase="asr_switching", ready=False, error=None)
 
@@ -1400,8 +1401,13 @@ async def transcribe(
     # Stream the upload straight to disk in 1 MiB chunks — the body is never
     # held as a single in-memory bytes object, so a large upload cannot OOM
     # the process. Oversize uploads are rejected with 413 before any work.
+    # Video detection happens after streaming. Hash the exact bytes we will
+    # probe, including for queue references whose source may have changed.
+    source_hash = hashlib.sha256()
     try:
-        upload_size = await _stream_upload_to(file, src_path, MAX_UPLOAD_BYTES)
+        upload_size = await _stream_upload_to(
+            file, src_path, MAX_UPLOAD_BYTES, on_chunk=source_hash.update,
+        )
     except _UploadTooLarge:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         set_job("idle")
@@ -1446,7 +1452,8 @@ async def transcribe(
         try:
             if await asyncio.to_thread(is_video_file, src_path):
                 stats["source_was_video"] = True
-                cache_name = f"{safe_cache_stem(file.filename or 'input')}__{upload_size}.mp3"
+                # Legacy name__size files remain playable via their history records.
+                cache_name = f"sha256-{source_hash.hexdigest()}.mp3"
                 mp3_path = AUDIO_CACHE_DIR / cache_name
                 if mp3_path.exists() and mp3_path.stat().st_size > 0:
                     logger.info("Reusing cached mp3 for %s: %s", file.filename, cache_name)
@@ -2194,7 +2201,7 @@ queue_api.init(
     max_upload_bytes=MAX_UPLOAD_BYTES,
     request_cancel=_request_cancel,
     set_job_owner=_set_job_owner,
-    is_ready=lambda: bool(boot_state.get("ready")) and not boot_state.get("switching"),
+    is_ready=lambda: boot_state["ready"] and not boot_state["switching"] and not summary.busy(),
     reserve_version_fn=lambda task_id: history_store.reserve_version(task_id),
     save_result_fn=lambda payload: _save_result_payload(payload),
     find_history_by_attempt_fn=lambda attempt: history_store.find_by_attempt(attempt),
@@ -2225,7 +2232,7 @@ summary.init(
     set_item_summary_fn=lambda qid, state, error: (
         queue_api.store.set_summary(qid, state, error) if queue_api.store else False
     ),
-    set_gate_fn=_summary_gate,
+    headers=_LLAMA_HEADERS,
     config_fn=lambda: workbench.store.snapshot() if workbench.store else {},
     list_summary_models_fn=_scan_summary_models,
     base_url_fn=lambda: runner.base_url,

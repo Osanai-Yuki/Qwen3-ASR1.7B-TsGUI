@@ -600,6 +600,88 @@ def test_restart_releases_a_stale_saving_claim(tmp_path):
     assert restarted.try_claim_save(item["id"], attempt) == "claimed"
 
 
+# --- queue recovery --------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [None, b"{broken", b"{}", b'{"items":{}}', b"\xff", b'{"paused":true,"items":[]}' + b" " * 256],
+    ids=["missing", "truncated", "no-items", "invalid-items", "bad-utf8", "oversize"],
+)
+def test_queue_recovery_preserves_uploads_across_new_work(tmp_path, monkeypatch, snapshot):
+    root = tmp_path / "queue"
+    staged = root / "uploads" / "aaaaaaaaaaaa.wav"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"only copy")
+    state = root / "queue.json"
+    if snapshot is not None:
+        state.write_bytes(snapshot)
+    with monkeypatch.context() as m:
+        m.setattr("backend.queue_store.MAX_QUEUE_FILE_BYTES", 256)
+        store = QueueStore(root)
+    assert store.snapshot()["items"] == []
+    assert not store.is_paused()
+    if snapshot is not None:
+        assert state.read_bytes() == snapshot
+    assert staged.read_bytes() == b"only copy"
+
+    # A new, healthy queue cannot establish ownership of the older upload.
+    item = store.add(qid=store.new_id(), filename="new.wav", staged_name="new.wav",
+                     size=1, align=False)
+    restarted = QueueStore(root)
+    assert restarted.get(item["id"])["status"] == "queued"
+    assert staged.read_bytes() == b"only copy"
+    assert restarted.staged_total_bytes() == len(b"only copy")
+    backups = list(root.glob("queue.*.unreadable"))
+    assert [p.read_bytes() for p in backups] == ([] if snapshot is None else [snapshot])
+
+
+def test_partial_queue_recovery_keeps_valid_jobs_and_rejected_sources(tmp_path):
+    store = QueueStore(tmp_path)
+    store.set_paused(True)
+    item = store.add(qid=store.new_id(), filename="ok.wav", staged_name="ok.wav",
+                     size=1, align=False)
+    store.set_status(item["id"], "running")
+    state = tmp_path / "queue.json"
+    data = json.loads(state.read_bytes())
+    data["items"].extend([
+        {"id": "a" * 12, "status": "invalid", "staged_name": "lost.wav"},
+        {"id": "b" * 12, "status": "queued", "staged_name": ["bad"]},
+    ])
+    original = json.dumps(data).encode()
+    state.write_bytes(original)
+    lost = store.uploads_dir / "lost.wav"
+    lost.write_bytes(b"keep")
+    restarted = QueueStore(tmp_path)
+    assert restarted.is_paused()
+    assert [row["id"] for row in restarted.snapshot()["items"]] == [item["id"]]
+    assert restarted.get(item["id"])["status"] == "queued"
+    restarted.set_paused(False)
+    assert QueueStore(tmp_path).get(item["id"])["status"] == "queued"
+    assert lost.read_bytes() == b"keep"
+    assert [p.read_bytes() for p in tmp_path.glob("queue.*.unreadable")] == [original]
+
+
+def test_queue_recovery_failed_archive_does_not_dispatch_rejected_job(tmp_path, monkeypatch):
+    state = tmp_path / "queue.json"
+    state.write_bytes(b"{broken")
+    store = QueueStore(tmp_path)
+    before = store.snapshot()
+
+    def locked(*_args):
+        raise PermissionError("snapshot locked")
+
+    with monkeypatch.context() as m:
+        m.setattr(type(state), "rename", locked)
+        with pytest.raises(PermissionError):
+            store.add(qid=store.new_id(), filename="new.wav", staged_name="new.wav",
+                      size=1, align=False)
+    assert state.read_bytes() == b"{broken"
+    assert store.snapshot() == before
+    store.set_paused(True)
+    assert QueueStore(tmp_path).is_paused()
+    assert [p.read_bytes() for p in tmp_path.glob("queue.*.unreadable")] == [b"{broken"]
+
+
 # --- history durability ----------------------------------------------------
 
 def test_history_write_leaves_no_temp_files(tmp_path):

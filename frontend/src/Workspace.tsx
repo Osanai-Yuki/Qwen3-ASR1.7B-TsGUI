@@ -5,9 +5,11 @@ import {
   deleteHistory, fetchQueue, shutdownApp, pauseQueue, reorderQueue, resumeQueue, retryQueueItem, retryQueueSave,
   updateHistoryView,
   addWorkbenchRoot, enqueueReference, fetchWorkbenchConfig, reexportQueueItem,
-  removeWorkbenchRoot, scanWorkbenchRoot, updateWorkbenchConfig,
+  pickWorkbenchFolder, removeWorkbenchRoot, scanWorkbenchRoot, updateWorkbenchConfig,
   fetchSummaryState, fetchSummaryModels, startBatchSummary, retryItemSummary,
+  reexportBatch,
 } from "./api";
+import { IconEllipsis, IconFolder } from "./components/icons";
 import { useJobStatus } from "./hooks/useJobStatus";
 import { useQueue } from "./hooks/useQueue";
 import { useReadiness, phaseLabel } from "./hooks/useReadiness";
@@ -19,7 +21,7 @@ import type {
 } from "./types";
 import { buildSubtitle, subtitleCues, SUBTITLE_FORMATS, type SubtitleFormat } from "./utils/subtitle";
 import { formatShort, formatDateTime } from "./utils/format";
-import { buildWorkbenchRows, EXPORT_STATE_LABEL, SUMMARY_STATE_LABEL, type WorkbenchRow } from "./utils/workbench";
+import { buildWorkbenchRows, EXPORT_STATE_LABEL, SUMMARY_STATE_LABEL, renderNamePreview, type WorkbenchRow } from "./utils/workbench";
 import { isSupported, MAX_UPLOAD_MB } from "./utils/fileTypes";
 import { addImportItems, reconcileReceipts, type ImportItem } from "./utils/importSession";
 import {
@@ -146,12 +148,23 @@ const BACKEND_TEXT: Record<string, string> = {
   "not_found": "记录不存在",
   "conflict": "操作与当前状态冲突，请刷新后重试",
   "unavailable": "当前不可用",
+  "folder_picker_local_only": "文件夹选择仅支持本机 Windows，请手动输入路径",
+  "folder_picker_unavailable": "文件夹选择仅支持本机 Windows，请手动输入路径",
+  "folder_picker_busy": "文件夹选择窗口已打开",
+  "folder_picker_failed": "无法打开文件夹选择窗口，请手动输入路径",
   "gone": "原始文件已不存在，请重新添加",
   "staged file no longer exists; re-enqueue it": "原始文件已不存在，请重新添加",
   "only failed/cancelled items can be retried": "只有失败或已取消的任务可以重新转写",
   "history persistence is not configured": "未配置结果保存目录",
   "history write failed again; the temporary result is kept": "结果仍未能保存，临时结果已保留",
   "save_failed": "结果保存失败",
+  "summary_save": "摘要保存失败，转写原文已保留",
+  "summary_call": "总结模型请求失败",
+  "summary_parse": "总结模型返回的内容格式有误",
+  "model_busy": "模型正在使用或尚未就绪，请稍后重试",
+  "swap_in_failed": "无法加载总结模型，已恢复识别模型",
+  "swap_back_failed": "识别模型未能恢复，转写队列正在等待",
+  "summary_model_missing": "未找到所选总结模型",
   "staged_file_missing": "原始文件已不存在，请重新添加",
   "invalid_staged_name": "暂存文件名无效，请重新添加文件",
   "version_reservation_failed": "结果版本分配失败，可重新转写",
@@ -332,6 +345,7 @@ export default function Workspace() {
   // ---- workbench mode (folder-driven batch pipeline) --------------------
   const [wbConfig, setWbConfig] = useState<WorkbenchConfig | null>(null);
   const [wbRootInput, setWbRootInput] = useState("");
+  const [wbPickingFolder, setWbPickingFolder] = useState(false);
   const [wbExportInput, setWbExportInput] = useState("");
   const [wbScanRoot, setWbScanRoot] = useState("");
   const [wbScan, setWbScan] = useState<WorkbenchScanItem[]>([]);
@@ -345,6 +359,8 @@ export default function Workspace() {
   const [wbSummary, setWbSummary] = useState<SummaryPhaseState | null>(null);
   const [wbModels, setWbModels] = useState<SummaryModelInfo[]>([]);
   const [wbSummaryBatch, setWbSummaryBatch] = useState("");
+  const [wbTemplate, setWbTemplate] = useState("{stem}");
+  const [wbPrompt, setWbPrompt] = useState("");
 
   const notify = useCallback((message: string) => {
     setToast(message);
@@ -651,6 +667,8 @@ export default function Workspace() {
     const cfg = await fetchWorkbenchConfig();
     setWbConfig(cfg);
     setWbExportInput(cfg.export_root || "");
+    setWbTemplate(cfg.export_name_template || "{stem}");
+    setWbPrompt(cfg.summary_prompt || "");
     setWbScanRoot((current) => current || cfg.roots[0]?.id || "");
   }, []);
   const refreshWbRecords = useCallback(async () => {
@@ -704,6 +722,64 @@ export default function Workspace() {
     if (isApiError(res)) { setWbError(statusMessage(res.error)); return; }
     notify("已加入单条总结队列");
     void fetchSummaryState().then(setWbSummary);
+  }
+  async function wbSaveTemplate() {
+    setWbError("");
+    const res = await updateWorkbenchConfig({ export_name_template: wbTemplate.trim() });
+    if (isApiError(res)) { setWbError("命名模板无效：需包含 {stem}，占位符仅限 stem/date/time/model/batch/id"); return; }
+    setWbConfig(res);
+    notify("命名模板已保存");
+  }
+  async function wbSavePrompt() {
+    setWbError("");
+    const res = await updateWorkbenchConfig({ summary_prompt: wbPrompt.trim() || null });
+    if (isApiError(res)) { setWbError("prompt 模板无效（不超过 4000 字）"); return; }
+    setWbConfig(res);
+    notify(wbPrompt.trim() ? "总结 prompt 已保存" : "已恢复默认总结 prompt");
+  }
+  async function wbReexportBatch() {
+    const batchId = wbSummaryBatch || wbBatches[0]?.id;
+    if (!batchId) return;
+    setWbError("");
+    const res = await reexportBatch(batchId);
+    if (isApiError(res)) { setWbError(statusMessage(res.error)); return; }
+    notify(`批量重导完成：成功 ${res.done}，失败 ${res.failed}`);
+    void refreshQueue();
+  }
+  async function wbForceSummarize() {
+    const batchId = wbSummaryBatch || wbBatches[0]?.id;
+    if (!batchId) return;
+    setWbError("");
+    const res = await startBatchSummary(batchId, true);
+    if (isApiError(res)) { setWbError(statusMessage(res.error)); return; }
+    notify("已加入整批重总结队列（含已完成条目）");
+    void fetchSummaryState().then(setWbSummary);
+  }
+  const wbNamePreview = renderNamePreview(wbTemplate, {
+    stem: "demo-meeting",
+    date: new Date().toISOString().slice(0, 10).replace(/-/g, ""),
+    time: new Date().toTimeString().slice(0, 5).replace(":", ""),
+    model: readiness?.current_model || "asr-model",
+    batch: wbBatchName.trim() || "批次",
+    id: "abcd1234",
+  });
+
+  async function wbPickFolder() {
+    if (wbBusy || wbPickingFolder) return;
+    setWbPickingFolder(true);
+    setWbError("");
+    try {
+      const res = await pickWorkbenchFolder();
+      if (isApiError(res)) {
+        setWbError(statusMessage(res.error));
+      } else if (res.path !== null) {
+        setWbRootInput(res.path);
+      }
+    } catch {
+      setWbError(statusMessage("folder_picker_failed"));
+    } finally {
+      setWbPickingFolder(false);
+    }
   }
 
   async function wbAddRoot() {
@@ -1422,7 +1498,7 @@ export default function Workspace() {
         <div className="asr-machine"><b>{dateOf(new Date().toISOString())}</b><span><i />本地运行</span></div>
         <button className="asr-brand" onClick={() => navigate("library", null)} aria-label="Qwen ASR 结果库"><span>Qwen ASR</span></button>
         <button className="asr-button asr-new" onClick={() => openImport()}><span>新建转写</span><b>＋</b></button>
-        <div className="asr-more-wrap"><button className="asr-more" aria-label="更多设置" aria-expanded={moreOpen} onClick={() => setMoreOpen((open) => !open)}>•••</button>
+        <div className="asr-more-wrap"><button className="asr-more" aria-label="更多设置" aria-expanded={moreOpen} onClick={() => setMoreOpen((open) => !open)}><IconEllipsis /></button>
           {moreOpen && <div className="asr-popover" role="menu"><button role="menuitem" onClick={() => { setSettingsOpen(true); setMoreOpen(false); }}>模型与存储</button><button role="menuitem" onClick={() => { refreshBatches(); refreshCache(); results.reload(); setMoreOpen(false); }}>刷新状态</button><button role="menuitem" disabled={exiting} onClick={() => void exitApp()}>退出应用</button><p>{health?.current_model || "模型状态读取中"}<small>{statusMessage(health?.aligner_status) || "对齐器状态未知"}</small></p></div>}
         </div>
       </header>
@@ -1515,7 +1591,15 @@ export default function Workspace() {
             <div className="asr-wb-grid">
               <div className="asr-wb-panel">
                 <h3>批准的文件夹</h3>
-                <div className="asr-wb-root-add"><input className="asr-wb-input" value={wbRootInput} onChange={(event) => setWbRootInput(event.target.value)} placeholder="文件夹绝对路径，如 E:\meetings" aria-label="文件夹路径" /><button className="asr-button asr-button-small" disabled={wbBusy || !wbRootInput.trim()} onClick={() => void wbAddRoot()}>批准</button></div>
+                <div className="asr-wb-root-add">
+                  <div className="asr-wb-path-field">
+                    <input className="asr-wb-input" value={wbRootInput} onChange={(event) => setWbRootInput(event.target.value)} readOnly={wbPickingFolder} placeholder="文件夹绝对路径，如 E:\meetings" aria-label="文件夹路径" />
+                    <button type="button" className="asr-wb-folder-picker" aria-disabled={wbBusy || wbPickingFolder} onClick={() => void wbPickFolder()} aria-label="浏览文件夹" title="浏览文件夹">
+                      <IconFolder />
+                    </button>
+                  </div>
+                  <button className="asr-button asr-button-small" disabled={wbBusy || wbPickingFolder || !wbRootInput.trim()} onClick={() => void wbAddRoot()}>批准</button>
+                </div>
                 {wbConfig?.roots.length ? <ul className="asr-wb-roots">{wbConfig.roots.map((root) => <li key={root.id}><button className={"asr-wb-root " + (wbScanRoot === root.id ? "selected" : "")} title={root.path} onClick={() => { setWbScanRoot(root.id); setWbScan([]); setWbSelected(new Set()); }}>{root.label}</button><button className="asr-text-button" onClick={() => void wbRemoveRoot(root.id)}>移除</button></li>)}</ul> : <p className="asr-empty-inline">还没有批准的文件夹。批准后才能扫描与入队；处理只读源文件，不复制。</p>}
               </div>
               <div className="asr-wb-panel">
@@ -1524,21 +1608,33 @@ export default function Workspace() {
                 <div className="asr-wb-formats">{SUBTITLE_FORMATS.map((fmt) => <label key={fmt.id} className="asr-check-option"><input type="checkbox" checked={wbConfig?.formats.includes(fmt.id) ?? false} onChange={() => void wbToggleFormat(fmt.id)} />{fmt.label}</label>)}</div>
                 <label className="asr-check-option"><input type="checkbox" checked={wbConfig?.auto_export ?? false} onChange={() => void wbToggleAuto()} />转写完成后自动导出</label>
                 <p className="asr-import-note">写入「导出根目录 / 批次名 / 原文件名.格式」；重名自动加后缀，不覆盖已有文件。</p>
+                <div className="asr-wb-root-add"><input className="asr-wb-input" value={wbTemplate} onChange={(event) => setWbTemplate(event.target.value)} placeholder="{stem}" aria-label="导出命名模板" /><button className="asr-button asr-button-small" onClick={() => void wbSaveTemplate()}>保存模板</button></div>
+                <p className="asr-import-note">占位符：{"{stem} {date} {time} {model} {batch} {id}"}（必须含 {"{stem}"}）。预览：<b>{wbNamePreview}.srt</b></p>
                 <label className="asr-check-option"><input type="checkbox" checked={wbConfig?.summarize ?? false} onChange={() => void wbToggleSummarize()} />批次完成后自动总结</label>
                 <select className="asr-wb-input" value={wbConfig?.summary_model ?? ""} onChange={(event) => void wbSelectModel(event.target.value)} aria-label="总结模型">
                   <option value="">选择总结模型（models/summary）</option>
                   {wbModels.map((model) => <option key={model.name} value={model.name}>{model.name}</option>)}
                 </select>
                 <p className="asr-import-note">总结采用批后顺序换模：换入 instruct 模型期间转写暂停（409），完成后自动换回原 ASR 模型。摘要/关键词/特别内容由模型生成，可单条重跑。</p>
+                <textarea className="asr-wb-input asr-wb-prompt" value={wbPrompt} onChange={(event) => setWbPrompt(event.target.value)} rows={4} placeholder="留空使用内置默认 prompt（要求只输出 JSON：title/summary/keywords/highlights）" aria-label="总结 prompt 模板" />
+                <div className="asr-wb-root-add"><button className="asr-button asr-button-small" onClick={() => void wbSavePrompt()}>保存 prompt</button><button className="asr-text-button" onClick={() => { setWbPrompt(""); void updateWorkbenchConfig({ summary_prompt: null }).then((r) => { if (!isApiError(r)) { setWbConfig(r); notify("已恢复默认总结 prompt"); } }); }}>恢复默认</button></div>
               </div>
             </div>
             {wbSummary && (wbSummary.phase === "swapping_in" || wbSummary.phase === "summarizing" || wbSummary.phase === "swapping_back") && <div className="asr-active-strip"><div><strong>总结阶段 · {wbSummary.phase === "summarizing" ? `正在总结 ${wbSummary.done}/${wbSummary.total}` : wbSummary.phase === "swapping_in" ? "正在换入总结模型" : "正在换回 ASR 模型"}</strong><span>模型 {wbSummary.model} · 期间转写暂停，队列自动等待</span></div></div>}
-            {wbSummary && wbSummary.phase === "failed" && <div className="asr-active-strip paused"><div><strong>总结阶段失败：{statusMessage(wbSummary.error)}</strong><span>{wbSummary.error === "swap_back_failed" ? "ASR 未恢复：请用启动重试恢复模型后再总结" : "可重试本批次总结"}</span></div>{wbSummary.batch_id && wbSummary.error !== "swap_back_failed" && <button className="asr-text-button" onClick={() => void startBatchSummary(wbSummary.batch_id!).then((r) => { if (isApiError(r)) setWbError(statusMessage(r.error)); else void fetchSummaryState().then(setWbSummary); })}>重试总结</button>}</div>}
+            {wbSummary?.phase === "failed" && <div className="asr-active-strip paused">
+              <strong>{statusMessage(wbSummary.error)}</strong>
+              {wbSummary.error === "swap_back_failed"
+                ? <button className="asr-text-button" onClick={restart}>重试启动识别模型</button>
+                : wbSummary.batch_id && <button className="asr-text-button" onClick={() => void startBatchSummary(wbSummary.batch_id!).then((r) => { if (isApiError(r)) setWbError(statusMessage(r.error)); else void fetchSummaryState().then(setWbSummary); })}>重试总结</button>}
+            </div>}
             {wbSummary && wbSummary.phase === "interrupted" && <div className="asr-active-strip paused"><div><strong>上次总结被重启中断</strong><span>ASR 已由启动恢复；未完成的条目可单条重总结。</span></div></div>}
             <div className="asr-wb-panel">
               <h3>扫描与顺序转写</h3>
               <div className="asr-wb-scanbar">
-                <select className="asr-wb-input" value={wbScanRoot} onChange={(event) => { setWbScanRoot(event.target.value); setWbScan([]); setWbSelected(new Set()); }} aria-label="选择文件夹">{(wbConfig?.roots ?? []).map((root) => <option key={root.id} value={root.id}>{root.label}</option>)}</select>
+                <select className="asr-wb-input" value={wbScanRoot} onChange={(event) => { setWbScanRoot(event.target.value); setWbScan([]); setWbSelected(new Set()); }} aria-label="选择文件夹">
+                  {!wbConfig?.roots.length && <option value="" disabled>暂无已批准的文件夹</option>}
+                  {(wbConfig?.roots ?? []).map((root) => <option key={root.id} value={root.id}>{root.label}</option>)}
+                </select>
                 <button className="asr-button asr-button-small" disabled={wbBusy || !wbScanRoot} onClick={() => void wbDoScan()}>扫描</button>
                 <input className="asr-wb-input" value={wbBatchName} onChange={(event) => setWbBatchName(event.target.value)} placeholder="批次名（默认文件夹名）" aria-label="批次名" />
                 <label className="asr-check-option"><input type="checkbox" checked={wbAlign} onChange={(event) => setWbAlign(event.target.checked)} />词级对齐</label>
@@ -1552,6 +1648,8 @@ export default function Workspace() {
               <div className="asr-wb-scanbar">
                 <select className="asr-wb-input" value={wbSummaryBatch || wbBatches[0]?.id || ""} onChange={(event) => setWbSummaryBatch(event.target.value)} aria-label="选择要总结的批次">{wbBatches.map((batch) => <option key={batch.id} value={batch.id}>{batch.name}</option>)}</select>
                 <button className="asr-button asr-button-small" disabled={!wbBatches.length || !wbConfig?.summary_model} onClick={() => void wbStartBatch()}>总结本批次</button>
+                <button className="asr-button asr-button-small" disabled={!wbBatches.length || !wbConfig?.summary_model} onClick={() => void wbForceSummarize()}>重总结本批次</button>
+                <button className="asr-button asr-button-small" disabled={!wbBatches.length || !wbConfig?.export_root} onClick={() => void wbReexportBatch()}>批量重导</button>
               </div>
               <div className="asr-wb-table" role="table" aria-label="工作台结果">
                 <div className="asr-wb-head" role="row"><span role="columnheader">标题</span><span role="columnheader">摘要</span><span role="columnheader">时长</span><span role="columnheader">完成时间</span><span role="columnheader">关键词</span><span role="columnheader">特别内容</span><span role="columnheader">导出</span><span role="columnheader">总结</span></div>

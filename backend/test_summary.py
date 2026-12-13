@@ -20,7 +20,7 @@ def _setup(tmp_path, monkeypatch, *, llm=None, swap_in_error=False, swap_out_err
     wb.store.update_config({"summarize": True, "summary_model": "m"})
     qapi.store = QueueStore(tmp_path / "queue")
     history = HistoryStore(tmp_path / "history")
-    calls = {"swap_in": [], "swap_out": 0, "gate": []}
+    calls = {"swap_in": [], "swap_out": 0, "prompts": []}
     records = {}
     for hid, text in (("h1", "今天决定上线新导出流程。张三负责待办。"), ("h2", "第二段转写内容。")):
         rec = history.save(filename=f"{hid}.wav", text=text,
@@ -38,13 +38,15 @@ def _setup(tmp_path, monkeypatch, *, llm=None, swap_in_error=False, swap_out_err
         calls["swap_in"].append(path)
         if swap_in_error:
             raise RuntimeError("load failed")
+        return True
 
     def swap_out():
         calls["swap_out"] += 1
         if swap_out_error:
             raise RuntimeError("restore failed")
 
-    async def fake_llm(text, title):
+    async def fake_llm(text, title, system_prompt=None):
+        calls["prompts"].append(system_prompt)
         if llm is not None:
             return llm(text, title)
         if "张三" in text:
@@ -60,7 +62,7 @@ def _setup(tmp_path, monkeypatch, *, llm=None, swap_in_error=False, swap_out_err
         list_batch_items_fn=lambda bid: [i for i in qapi.store.snapshot()["items"] if i.get("batch_id") == bid],
         find_item_by_history_fn=lambda hid: next((i for i in qapi.store.snapshot()["items"] if i.get("history_id") == hid), None),
         set_item_summary_fn=lambda qid, state, error: qapi.store.set_summary(qid, state, error),
-        set_gate_fn=lambda active: calls["gate"].append(active),
+        headers={"Authorization": "Bearer test-key"},
         config_fn=lambda: wb.store.snapshot(),
         list_summary_models_fn=lambda: [{"name": "m", "path": str(tmp_path / "m.gguf"), "size": 1}],
         base_url_fn=lambda: "http://127.0.0.1:1",
@@ -109,6 +111,33 @@ def test_build_prompt_truncates():
     assert len(messages[1]["content"]) < sm.MAX_TRANSCRIPT_CHARS + 200
 
 
+def test_build_prompt_override_and_default():
+    assert sm.build_prompt("t", "x", "自定义指令")[0]["content"] == "自定义指令"
+    assert "JSON" in sm.build_prompt("t", "x")[0]["content"]
+
+
+def test_prompt_override_reaches_llm(tmp_path, monkeypatch):
+    calls, records, items, history = _setup(tmp_path, monkeypatch)
+    wb.store.update_config({"summary_prompt": "自定义指令"})
+    _drive()
+    assert calls["prompts"] == ["自定义指令", "自定义指令"]
+
+
+def test_force_resummarizes_done_items(tmp_path, monkeypatch):
+    calls, records, items, history = _setup(tmp_path, monkeypatch)
+    _drive()
+    assert calls["swap_out"] == 1
+
+    async def again():
+        ok, error = sm.start_batch("b1", force=True)
+        assert ok and error is None
+        if sm._task is not None:
+            await sm._task
+    asyncio.run(again())
+    assert sm.state()["total"] == 2
+    assert calls["swap_out"] == 2
+
+
 # phase machine
 
 
@@ -117,7 +146,6 @@ def test_phase_happy_path_and_per_item_degradation(tmp_path, monkeypatch):
     _drive()
     assert calls["swap_in"] == [str(tmp_path / "m.gguf")]
     assert calls["swap_out"] == 1
-    assert calls["gate"] == [True, False]
     state = sm.state()
     assert state["phase"] == "finished" and state["done"] == 2 and state["total"] == 2
     by_hid = {i["history_id"]: i for i in qapi.store.snapshot()["items"]}
@@ -135,7 +163,6 @@ def test_phase_swap_in_failure_restores_asr(tmp_path, monkeypatch):
     calls, _, _, _ = _setup(tmp_path, monkeypatch, swap_in_error=True)
     _drive()
     assert calls["swap_out"] == 1
-    assert calls["gate"] == []
     assert sm.state()["phase"] == "failed"
     assert sm.state()["error"] == "swap_in_failed"
 
@@ -145,7 +172,6 @@ def test_phase_swap_out_failure_keeps_gate(tmp_path, monkeypatch):
     _drive()
     assert sm.state()["phase"] == "failed"
     assert sm.state()["error"] == "swap_back_failed"
-    assert calls["gate"] == [True, True]
 
 
 def test_retry_item_reruns_done_summary(tmp_path, monkeypatch):
@@ -170,8 +196,11 @@ def test_maybe_start_batch_requires_terminal_and_config(tmp_path, monkeypatch):
         assert sm.maybe_start_batch("b1") is False
         qapi.store.set_status(items[0]["id"], "done", history_id=records["h1"])
         assert sm.maybe_start_batch("b1") is True
+        assert sm.busy()
         wb.store.update_config({"summarize": False})
         assert sm.maybe_start_batch("b1") is False
+        await sm._task
+        assert not sm.busy()
     asyncio.run(checks())
 
 
@@ -183,7 +212,7 @@ def test_restart_reconciles_interrupted_phase(tmp_path, monkeypatch):
         swap_in_fn=lambda p: None, swap_out_fn=lambda: None,
         read_history_fn=lambda h: None, save_summary_fn=lambda h, s: None,
         list_batch_items_fn=lambda b: [], find_item_by_history_fn=lambda h: None,
-        set_item_summary_fn=lambda q, s, e: False, set_gate_fn=lambda a: None,
+        set_item_summary_fn=lambda q, s, e: False, headers={},
         config_fn=lambda: {}, list_summary_models_fn=lambda: [],
         base_url_fn=lambda: "",
     )
@@ -239,6 +268,10 @@ def test_llm_call_over_http_with_hostile_proxy(tmp_path, monkeypatch):
         protocol_version = "HTTP/1.1"
 
         def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if self.headers.get("Authorization") != "Bearer test-key":
+                self.send_error(401)
+                return
             body = json.dumps({"choices": [{"message": {"content": "{\"summary\":\"ok\"}"}}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -260,3 +293,128 @@ def test_llm_call_over_http_with_hostile_proxy(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_save_returning_none_is_a_failure(tmp_path, monkeypatch):
+    _, records, items, history = _setup(tmp_path, monkeypatch)
+    monkeypatch.setitem(sm._deps, "save_summary_fn", lambda *_: None)
+    original = history.get(records["h1"])
+    _drive()
+    row = qapi.store.get(items[0]["id"])
+    assert (row["summary_state"], row["summary_error"]) == ("failed", "summary_save")
+    assert history.get(records["h1"]) == original
+
+
+@pytest.mark.parametrize("busy", ["transcribing", "switching", "not_ready"])
+def test_summary_does_not_restart_an_occupied_runner(tmp_path, monkeypatch, busy):
+    calls, *_ = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(main_mod, "job_state", {"status": busy})
+    monkeypatch.setattr(main_mod, "boot_state", {"ready": busy != "not_ready", "switching": busy == "switching"})
+    monkeypatch.setitem(sm._deps, "swap_in_fn", main_mod._summary_swap_in)
+    monkeypatch.setattr(main_mod, "_start_asr", lambda **kw: pytest.fail("occupied runner"))
+    _drive()
+    assert calls["swap_out"] == 0
+    assert sm.state()["error"] == "model_busy"
+
+
+@pytest.mark.parametrize("fail_in", [False, True])
+def test_restore_failure_allows_boot_retry(tmp_path, monkeypatch, fail_in):
+    _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(main_mod, "boot_state", {"ready": True, "switching": False})
+    monkeypatch.setattr(main_mod, "job_state", {"status": "idle"})
+    monkeypatch.setattr(main_mod, "_SUMMARY_PREV_ASR", None)
+    monkeypatch.setitem(sm._deps, "swap_in_fn", main_mod._summary_swap_in)
+    monkeypatch.setitem(sm._deps, "swap_out_fn", main_mod._summary_swap_out)
+    client = make_client(tmp_path=tmp_path)
+    model = tmp_path / "original.gguf"
+    model.touch()
+    main_mod.runner.bin_path = model
+    main_mod.runner.current_config = {"model_path": str(model), "mmproj_path": None, "ctx_size": 12345}
+    starts = []
+
+    def start(**kw):
+        starts.append(kw)
+        if len(starts) == 2 or (fail_in and len(starts) == 1):
+            raise RuntimeError("private model path")
+
+    monkeypatch.setattr(main_mod, "_start_asr", start)
+    _drive()
+    assert sm.state()["error"] == "swap_back_failed"
+    state = client.get("/api/readiness").json()
+    assert state["phase"] == "error" and not state["ready"] and not state["switching"]
+    assert "private" not in str(state)
+    assert not main_mod._claim_job()
+    assert starts[1]["ctx_size"] == 12345
+    assert sm.start_batch("b1") == (False, "swap_back_failed")
+    monkeypatch.setenv("SKIP_LLAMA", "0")
+    monkeypatch.setattr(main_mod, "_warmup_asr", lambda: None)
+    monkeypatch.setattr(main_mod, "_cleanup_stale_tmp", lambda: None)
+    boot = main_mod._boot_sequence
+    finished = threading.Event()
+
+    def retry():
+        boot()
+        finished.set()
+
+    monkeypatch.setattr(main_mod, "_boot_sequence", retry)
+    assert client.post("/api/readiness/retry").json()["ok"]
+    assert finished.wait(5)
+    assert starts[2] == starts[1]
+    assert client.get("/api/readiness").json()["ready"]
+    assert sm.state()["error"] is None
+    assert main_mod._claim_job()
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "error"])
+def test_last_terminal_item_triggers_summary(tmp_path, monkeypatch, outcome):
+    calls, _, _, _ = _setup(tmp_path, monkeypatch)
+    store = qapi.store
+    item = store.add(qid=store.new_id(), filename="last.wav", staged_name="last.wav",
+                     size=1, align=False, batch_id="b1")
+    (store.uploads_dir / "last.wav").write_bytes(b"x")
+
+    async def finish(**kwargs):
+        return {"cancelled": True} if outcome == "cancelled" else {"error": "extract_failed"}
+
+    monkeypatch.setitem(qapi._deps, "transcribe_fn", finish)
+    monkeypatch.setitem(qapi._deps, "maybe_summarize_fn", sm.maybe_start_batch)
+
+    async def check():
+        assert await qapi.process_next_once()
+        assert store.get(item["id"])["status"] == outcome
+        assert sm._task is not None
+        await sm._task
+
+    asyncio.run(check())
+    assert calls["swap_out"] == 1
+
+
+def test_preflight_failure_does_not_touch_runner(tmp_path, monkeypatch):
+    calls, *_ = _setup(tmp_path, monkeypatch)
+
+    def unavailable():
+        raise OSError("model directory unavailable")
+
+    monkeypatch.setitem(sm._deps, "list_summary_models_fn", unavailable)
+    _drive()
+    assert sm.state()["error"] == "internal_error"
+    assert not calls["swap_in"] and not calls["swap_out"]
+
+
+def test_restore_failure_holds_already_queued_summaries(tmp_path, monkeypatch):
+    calls, records, _, _ = _setup(tmp_path, monkeypatch, swap_out_error=True)
+
+    async def check():
+        assert sm.retry_item(records["h1"])[0]
+        assert sm.retry_item(records["h2"])[0]
+        while sm.state()["error"] != "swap_back_failed":
+            await asyncio.sleep(0.01)
+        assert len(calls["swap_in"]) == 1
+        assert sm.busy()
+        monkeypatch.setitem(sm._deps, "swap_out_fn", lambda: None)
+        sm.on_asr_ready()
+        await sm._task
+        assert len(calls["swap_in"]) == 2
+        assert sm.state()["phase"] == "finished"
+
+    asyncio.run(asyncio.wait_for(check(), timeout=5))

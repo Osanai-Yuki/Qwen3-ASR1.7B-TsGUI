@@ -650,6 +650,51 @@ def test_middleware_rejects_cross_port_local_origin():
     assert ok.status_code == 200
 
 
+def test_video_cache_uses_all_bytes_and_preserves_legacy_playback(tmp_path, monkeypatch):
+    client = make_client(tmp_path=tmp_path)
+    cache = tmp_path / "audio_cache"
+    cache.mkdir()
+    monkeypatch.setattr(main_mod, "AUDIO_CACHE_DIR", cache)
+    monkeypatch.setattr(main_mod, "is_video_file", lambda _p: True)
+    monkeypatch.setattr(main_mod, "probe_audio_bitrate", lambda _p: None)
+    monkeypatch.setattr(main_mod, "probe_duration", lambda _p: 4.0)
+    monkeypatch.setattr(main_mod, "split_audio", lambda path, *_args: [(path, 0.0, 0.0)])
+    extracted = []
+
+    def extract(src, dst, _bitrate):
+        extracted.append(dst.name)
+        dst.write_bytes(src.read_bytes()[-1:])
+
+    async def recognize(_client, path, initial_prompt=None):
+        return {"text": path.read_bytes().decode(), "segments": []}
+
+    monkeypatch.setattr(main_mod, "extract_audio_to_mp3", extract)
+    monkeypatch.setattr(main_mod, "_transcribe_chunk", recognize)
+
+    # Only the last byte differs, beyond the first 1 MiB upload chunk.
+    prefix = b"x" * (1 << 20)
+    legacy = cache / f"clip__{len(prefix) + 1}.mp3"
+    legacy.write_bytes(b"legacy")
+
+    def run(name, tail):
+        result = client.post(
+            "/api/transcribe", files={"file": (name, prefix + tail, "video/mp4")},
+        ).json()
+        assert result["text"] == tail.decode()
+        record = client.get("/api/history/" + result["history_id"]).json()
+        key = record["audio_cache_name"]
+        assert client.get("/api/audio-cache/" + key).content == tail
+        return key
+
+    first = run("clip.mp4", b"A")
+    second = run("clip.mp4", b"B")
+    assert first != second
+    assert run("会议甲.mp4", b"A") == first
+    assert run("会议乙.mp4", b"B") == second
+    assert extracted == [first, second]
+    assert client.get("/api/audio-cache/" + legacy.name).content == b"legacy"
+
+
 def test_extract_failure_clears_partial_cache_mp3(tmp_path, monkeypatch):
     """A failed video->MP3 extract must not leave a partial MP3 that a retry
     would silently reuse as truncated audio."""

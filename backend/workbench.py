@@ -6,17 +6,20 @@ against a user-approved root here. Config lives in ``data/workbench.json``
 and follows queue_store.py's hardening conventions: atomic writes, size
 ceiling, corrupted state rebuilt instead of crashing.
 """
+import base64
 import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import threading
 import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Body, Query
+from fastapi import APIRouter, Body, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import export_formats
@@ -28,11 +31,30 @@ router = APIRouter()
 _VALID_ID = re.compile(r"[0-9a-f]{12}")
 MAX_CONFIG_BYTES = 1024 * 1024
 SCAN_LIMIT_CAP = 5000
+NAME_PLACEHOLDERS = ("stem", "date", "time", "model", "batch", "id")
+DEFAULT_NAME_TEMPLATE = "{stem}"
 _ILLEGAL = re.compile(r'[<>:"/\\|?*]')
 _C0 = re.compile(r"[\x00-\x1f\x7f]")
 
 store: "WorkbenchStore | None" = None
 _suffixes: set[str] = set()
+_folder_picker_lock = threading.Lock()
+_FOLDER_PICKER_SCRIPT = """
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+try {
+    $dialog.Description = '选择要批准的文件夹'
+    $dialog.ShowNewFolderButton = $false
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::Write($dialog.SelectedPath)
+    }
+} finally {
+    $dialog.Dispose()
+}
+"""
 
 
 def init(*, data_dir: Path, allowed_suffixes: set[str]) -> None:
@@ -79,6 +101,8 @@ class WorkbenchStore:
             "auto_export": True,
             "summarize": False,
             "summary_model": None,
+            "export_name_template": DEFAULT_NAME_TEMPLATE,
+            "summary_prompt": None,
         }
         self._load()
 
@@ -103,6 +127,8 @@ class WorkbenchStore:
                 "auto_export": bool(data.get("auto_export", True)),
                 "summarize": bool(data.get("summarize", False)),
                 "summary_model": data.get("summary_model") if isinstance(data.get("summary_model"), str) else None,
+                "export_name_template": data.get("export_name_template") if isinstance(data.get("export_name_template"), str) and data.get("export_name_template") else DEFAULT_NAME_TEMPLATE,
+                "summary_prompt": data.get("summary_prompt") if isinstance(data.get("summary_prompt"), str) and data.get("summary_prompt").strip() else None,
             }
         except Exception as e:
             logger.warning("Workbench config unreadable (%s); starting empty", e)
@@ -231,8 +257,44 @@ class WorkbenchStore:
                 if value is not None and not isinstance(value, str):
                     return "invalid_summary_model"
                 self._state["summary_model"] = value
+            if "export_name_template" in patch:
+                value = patch["export_name_template"]
+                if not isinstance(value, str) or not value.strip() or len(value) > 120:
+                    return "invalid_name_template"
+                unknown = set(re.findall(r"\{([a-z_]*)\}", value)) - set(NAME_PLACEHOLDERS)
+                if unknown or "{stem}" not in value:
+                    return "invalid_name_template"
+                self._state["export_name_template"] = value.strip()
+            if "summary_prompt" in patch:
+                value = patch["summary_prompt"]
+                if value is not None and (not isinstance(value, str) or len(value) > 4000):
+                    return "invalid_summary_prompt"
+                self._state["summary_prompt"] = value.strip() if isinstance(value, str) and value.strip() else None
             self._save_locked()
         return None
+
+
+def render_export_name(
+    template: str,
+    *,
+    stem: str,
+    identity: str,
+    batch_name: str | None,
+    model: str | None,
+    now: datetime | None = None,
+) -> str:
+    """Expand naming placeholders, then sanitise to one safe component."""
+    now = now or datetime.now()
+    parts = {
+        "stem": stem,
+        "date": now.strftime("%Y%m%d"),
+        "time": now.strftime("%H%M"),
+        "model": model or "unknown",
+        "batch": batch_name or "workbench",
+        "id": re.sub(r"[^0-9a-zA-Z]", "", identity)[:8] or "00000000",
+    }
+    rendered = re.sub(r"\{([a-z_]*)\}", lambda m: str(parts.get(m.group(1), m.group(0))), template)
+    return safe_component(rendered, stem) or stem
 
 
 def write_exports(
@@ -245,6 +307,8 @@ def write_exports(
     export_root: str,
     batch_name: str | None,
     formats: list[str],
+    name_template: str = DEFAULT_NAME_TEMPLATE,
+    model: str | None = None,
 ) -> list[dict]:
     """Atomically write one file per format under <export_root>/<batch>/.
 
@@ -255,15 +319,17 @@ def write_exports(
     directory = Path(export_root) / batch_dir
     directory.mkdir(parents=True, exist_ok=True)
     stem = export_stem(filename)
+    base = render_export_name(name_template, stem=stem, identity=identity,
+                              batch_name=batch_name, model=model)
     tag_base = re.sub(r"[^0-9a-zA-Z]", "", identity)[:8] or "00000000"
     written: list[dict] = []
     for fmt in formats:
-        desired = directory / f"{stem}.{fmt}"
+        desired = directory / f"{base}.{fmt}"
         target = desired
         counter = 1
         while target.exists() or _case_insensitive_exists(directory, target.name):
             tag = f"__{tag_base}" if counter == 1 else f"__{tag_base}-{counter}"
-            target = directory / f"{stem}{tag}.{fmt}"
+            target = directory / f"{base}{tag}.{fmt}"
             counter += 1
         content = export_formats.build_subtitle(fmt, text, segments, stats)
         tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
@@ -323,6 +389,8 @@ def auto_export(item: dict, resp: dict, history_id: str | None, *, force: bool =
             export_root=cfg["export_root"],
             batch_name=item.get("batch_name"),
             formats=cfg["formats"],
+            name_template=cfg.get("export_name_template") or DEFAULT_NAME_TEMPLATE,
+            model=(resp.get("stats") or {}).get("model"),
         )
     except Exception:
         logger.exception("Auto-export failed for queue item %s", item.get("id"))
@@ -331,6 +399,31 @@ def auto_export(item: dict, resp: dict, history_id: str | None, *, force: bool =
 
 
 # endpoints
+
+
+@router.post("/api/workbench/pick-folder")
+def workbench_pick_folder(request: Request):
+    loopback = {"127.0.0.1", "::1", "localhost"}
+    if request.url.hostname not in loopback or not request.client or request.client.host not in loopback:
+        return JSONResponse({"error": "folder_picker_local_only"}, status_code=403)
+    if sys.platform != "win32":
+        return JSONResponse({"error": "folder_picker_unavailable"}, status_code=501)
+    if not _folder_picker_lock.acquire(blocking=False):
+        return JSONResponse({"error": "folder_picker_busy"}, status_code=409)
+    try:
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        command = base64.b64encode(_FOLDER_PICKER_SCRIPT.encode("utf-16-le")).decode("ascii")
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", command],
+            stdin=subprocess.DEVNULL, capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW, check=True,
+        )
+        return {"path": result.stdout.decode("utf-8") or None}
+    except (KeyError, OSError, UnicodeError, subprocess.CalledProcessError):
+        logger.exception("Could not open the Windows folder picker")
+        return JSONResponse({"error": "folder_picker_failed"}, status_code=500)
+    finally:
+        _folder_picker_lock.release()
 
 
 @router.get("/api/workbench/config")
