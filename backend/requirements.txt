@@ -4,9 +4,6 @@ httpx>=0.28.0
 python-multipart>=0.0.18
 numpy>=2.0.0
 
-# 测试依赖
-pytest>=9.0.0
-
 # 桌面外壳（shell/shell_main.py，WebView2 窗口）
 pywebview>=5.1
 

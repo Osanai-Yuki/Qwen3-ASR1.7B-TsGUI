@@ -1,9 +1,7 @@
 """Server-side transcript export formats.
 
-Pure port of frontend/src/utils/subtitle.ts + format.ts so the workbench
-auto-export produces byte-identical files to the manual browser export.
-Keep the two in sync: frontend/tests/exportPlan.test.mjs and
-backend/test_export_formats.py assert the same rules.
+Keep workbench auto-export in sync with the browser exporters in
+frontend/src/utils/subtitle.ts and format.ts.
 """
 import json
 import math

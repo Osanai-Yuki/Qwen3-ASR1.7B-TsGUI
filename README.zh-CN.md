@@ -190,7 +190,7 @@ python run.py
 | 扫描、导出与命名 | [workbench.py](backend/workbench.py) · [export_formats.py](backend/export_formats.py) · [subtitle.ts](frontend/src/utils/subtitle.ts) · [exportPlan.ts](frontend/src/utils/exportPlan.ts) | 入队和执行时都要确认路径位于已批准的目录内。对照手动和自动导出的结果，检查重名后缀、ZIP 清单和时长未知时的处理方式。 |
 | 模型与总结 | [llamarunner.py](backend/llamarunner.py) · [summary.py](backend/summary.py) · [aligner_gpu.py](backend/aligner_gpu.py) · [forced_aligner.py](backend/forced_aligner.py) | 同一时间只允许一个任务占用模型。访问本机模型服务时保留认证和 `trust_env=False`。测试模型切换、写入失败和原参数恢复。 |
 
-### 本地开发与测试
+### 本地开发与构建检查
 
 **请在独立的项目副本中运行测试。** 只要导入 `backend.main`，应用就会初始化本地存储并尝试恢复队列。即使设置了 `SKIP_LLAMA=1`，也只是跳过了识别模型的启动。应用仍会读写 `data/`。
 
@@ -199,10 +199,7 @@ python run.py
 ```powershell
 conda activate qwen3asr
 $env:SKIP_LLAMA = "1"
-python -m pytest backend -q
-npm --prefix frontend run typecheck
-npm --prefix frontend run test:export-plan
-npm --prefix frontend run test:workbench
+python -m compileall -q backend shell run.py
 npm --prefix frontend run build
 ```
 
@@ -214,13 +211,7 @@ npm --prefix frontend run build
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-[CI](.github/workflows/ci.yml) 会检查前端，并运行指定的后端测试。本地执行 `pytest backend` 还会覆盖队列、桌面版、字幕和 VAD 测试。
-
-修改识别流程后，建议用同一段录音生成字幕，再与人工校对的版本对照。以下命令会报告词错误率（WER）、字符错误率（CER）和时间偏移。
-
-```powershell
-python tools\subcompare.py reference.srt result.vtt --min-iou 0.3 --html report.html
-```
+[CI](.github/workflows/ci.yml) 会执行 TypeScript 类型检查、构建前端、检查 Python 语法，并在不加载模型的情况下启动 API，检查就绪状态、队列和工作台配置接口。完整回归测试和验收资料仅在开发者本地保留。修改识别流程后，建议用同一段录音生成字幕，再与人工校对的版本对照。
 
 <a id="api"></a>
 

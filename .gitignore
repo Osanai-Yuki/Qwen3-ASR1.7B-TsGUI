@@ -12,6 +12,28 @@ frontend/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*.txt
 __pycache__/
 *.pyc
 .pytest_cache/
+# Local regression suites, coverage and development reports
+/backend/test_*.py
+/backend/tests/
+/frontend/tests/
+/frontend/src/**/*.test.*
+/frontend/src/**/*.spec.*
+/tests/
+/tools/subcompare.py
+/docs/acceptance/
+/docs/design/
+/docs/plans/
+/.screenshots/
+.coverage
+htmlcov/
+coverage/
+playwright-report/
+test-results/
+
+# Legacy fonts retained only in existing local checkouts
+/frontend/public/fonts/Geist-Variable.woff2
+/frontend/public/fonts/GeistMono-Variable.woff2
+
 build/
 dist/
 # Packaged distribution folders (build.bat app|shell|both).

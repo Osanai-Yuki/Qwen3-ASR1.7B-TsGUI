@@ -165,17 +165,14 @@ Save any recoverable results, exit the app, then copy `data/`, your original med
 | Scanning and export | [workbench.py](backend/workbench.py) · [export_formats.py](backend/export_formats.py) · [subtitle.ts](frontend/src/utils/subtitle.ts) · [exportPlan.ts](frontend/src/utils/exportPlan.ts) | Validate containment at enqueue and execution. Compare both exporters, name collisions, ZIP manifests and unknown durations. |
 | Models and summaries | [llamarunner.py](backend/llamarunner.py) · [summary.py](backend/summary.py) · [aligner_gpu.py](backend/aligner_gpu.py) · [forced_aligner.py](backend/forced_aligner.py) | Preserve exclusive model access, authenticated loopback requests and `trust_env=False`. Exercise swap failures, failed writes and configuration restoration. |
 
-### Local development and tests
+### Local development and build checks
 
 **Test in a separate checkout.** Importing `backend.main` initializes storage and reconciles the queue. `SKIP_LLAMA=1` skips recognizer startup but still allows reads and writes to `data/`. Run the following from a clean checkout with dependencies installed.
 
 ```powershell
 conda activate qwen3asr
 $env:SKIP_LLAMA = "1"
-python -m pytest backend -q
-npm --prefix frontend run typecheck
-npm --prefix frontend run test:export-plan
-npm --prefix frontend run test:workbench
+python -m compileall -q backend shell run.py
 npm --prefix frontend run build
 ```
 
@@ -185,11 +182,7 @@ For UI work, start the API below in the same terminal. From the project root in 
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-[CI](.github/workflows/ci.yml) checks the frontend and selected backend suites. Local `pytest backend` also covers queue, shell, subtitle and VAD tests. For recognition changes, compare real output against a reviewed reference for the same recording. The command below reports WER, CER and timing drift.
-
-```powershell
-python tools\subcompare.py reference.srt result.vtt --min-iou 0.3 --html report.html
-```
+[CI](.github/workflows/ci.yml) checks TypeScript, builds the frontend, checks Python syntax and starts the API without loading models to check readiness, queue and workbench configuration endpoints. The full regression suites and acceptance records stay in the developer’s local checkout. For recognition changes, compare real output against a reviewed reference for the same recording.
 
 <a id="api"></a>
 
