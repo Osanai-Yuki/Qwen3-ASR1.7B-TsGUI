@@ -798,6 +798,14 @@ async def process_next_once() -> bool:
     if item is None:
         return False
 
+    consumed = await _process_item(item)
+    if consumed:
+        _maybe_summarize(item)
+    return consumed
+
+
+async def _process_item(item: dict) -> bool:
+    assert store is not None and _deps is not None
     if item.get("source_mode") == "reference":
         workbench = _deps.get("workbench")
         if workbench is None:
@@ -923,7 +931,6 @@ async def process_next_once() -> bool:
                 store.set_persistence(item["id"], state="saved",
                                       history_id=resp["history_id"], attempt_id=attempt_id)
                 _run_auto_export(item, resp, resp["history_id"])
-            _maybe_summarize(item)
             store.set_status(item["id"], "cancelled",
                              history_id=resp.get("history_id"),
                              clear_history=not resp.get("history_id"),
@@ -946,7 +953,6 @@ async def process_next_once() -> bool:
                                   history_id=resp["history_id"], attempt_id=attempt_id)
             store.unlink_staged(item)
             _run_auto_export(item, resp, resp["history_id"])
-            _maybe_summarize(item)
             logger.info("Queue item %s done (history=%s)", item["id"], resp.get("history_id"))
             return True
         if has_payload:

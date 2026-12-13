@@ -153,6 +153,13 @@ const BACKEND_TEXT: Record<string, string> = {
   "history persistence is not configured": "未配置结果保存目录",
   "history write failed again; the temporary result is kept": "结果仍未能保存，临时结果已保留",
   "save_failed": "结果保存失败",
+  "summary_save": "摘要保存失败，转写原文已保留",
+  "summary_call": "总结模型请求失败",
+  "summary_parse": "总结模型返回的内容格式有误",
+  "model_busy": "模型正在使用或尚未就绪，请稍后重试",
+  "swap_in_failed": "无法加载总结模型，已恢复识别模型",
+  "swap_back_failed": "识别模型未能恢复，转写队列正在等待",
+  "summary_model_missing": "未找到所选总结模型",
   "staged_file_missing": "原始文件已不存在，请重新添加",
   "invalid_staged_name": "暂存文件名无效，请重新添加文件",
   "version_reservation_failed": "结果版本分配失败，可重新转写",
@@ -1582,7 +1589,12 @@ export default function Workspace() {
               </div>
             </div>
             {wbSummary && (wbSummary.phase === "swapping_in" || wbSummary.phase === "summarizing" || wbSummary.phase === "swapping_back") && <div className="asr-active-strip"><div><strong>总结阶段 · {wbSummary.phase === "summarizing" ? `正在总结 ${wbSummary.done}/${wbSummary.total}` : wbSummary.phase === "swapping_in" ? "正在换入总结模型" : "正在换回 ASR 模型"}</strong><span>模型 {wbSummary.model} · 期间转写暂停，队列自动等待</span></div></div>}
-            {wbSummary && wbSummary.phase === "failed" && <div className="asr-active-strip paused"><div><strong>总结阶段失败：{statusMessage(wbSummary.error)}</strong><span>{wbSummary.error === "swap_back_failed" ? "ASR 未恢复：请用启动重试恢复模型后再总结" : "可重试本批次总结"}</span></div>{wbSummary.batch_id && wbSummary.error !== "swap_back_failed" && <button className="asr-text-button" onClick={() => void startBatchSummary(wbSummary.batch_id!).then((r) => { if (isApiError(r)) setWbError(statusMessage(r.error)); else void fetchSummaryState().then(setWbSummary); })}>重试总结</button>}</div>}
+            {wbSummary?.phase === "failed" && <div className="asr-active-strip paused">
+              <strong>{statusMessage(wbSummary.error)}</strong>
+              {wbSummary.error === "swap_back_failed"
+                ? <button className="asr-text-button" onClick={restart}>重试启动识别模型</button>
+                : wbSummary.batch_id && <button className="asr-text-button" onClick={() => void startBatchSummary(wbSummary.batch_id!).then((r) => { if (isApiError(r)) setWbError(statusMessage(r.error)); else void fetchSummaryState().then(setWbSummary); })}>重试总结</button>}
+            </div>}
             {wbSummary && wbSummary.phase === "interrupted" && <div className="asr-active-strip paused"><div><strong>上次总结被重启中断</strong><span>ASR 已由启动恢复；未完成的条目可单条重总结。</span></div></div>}
             <div className="asr-wb-panel">
               <h3>扫描与顺序转写</h3>

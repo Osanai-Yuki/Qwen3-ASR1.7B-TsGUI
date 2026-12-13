@@ -50,7 +50,7 @@ def init(
     list_batch_items_fn,
     find_item_by_history_fn,
     set_item_summary_fn,
-    set_gate_fn,
+    headers: dict[str, str],
     config_fn,
     list_summary_models_fn,
     base_url_fn,
@@ -65,7 +65,7 @@ def init(
         "list_batch_items_fn": list_batch_items_fn,
         "find_item_by_history_fn": find_item_by_history_fn,
         "set_item_summary_fn": set_item_summary_fn,
-        "set_gate_fn": set_gate_fn,
+        "headers": headers,
         "config_fn": config_fn,
         "list_summary_models_fn": list_summary_models_fn,
         "base_url_fn": base_url_fn,
@@ -110,7 +110,16 @@ def _reconcile() -> None:
 
 def busy() -> bool:
     with _lock:
-        return _phase["phase"] in ACTIVE_PHASES
+        return bool(_runs) or _phase["phase"] in ACTIVE_PHASES
+
+
+def on_asr_ready() -> None:
+    """A successful boot has resolved a previous swap-back failure."""
+    with _lock:
+        if _phase.get("error") != "swap_back_failed":
+            return
+        _phase.update(phase="idle", error=None)
+    _persist()
 
 
 def state() -> dict:
@@ -180,6 +189,7 @@ async def _llm_call(text: str, title: str, system_prompt: str | None = None) -> 
     async with httpx.AsyncClient(timeout=180.0, trust_env=False) as client:
         resp = await client.post(
             f"{_deps['base_url_fn']()}/v1/chat/completions",
+            headers=_deps["headers"],
             json={"messages": build_prompt(text, title, system_prompt), "temperature": 0.2,
                   "max_tokens": 1024, "stream": False},
         )
@@ -213,7 +223,7 @@ def maybe_start_batch(batch_id: str | None) -> bool:
         return False
     if not any(it.get("history_id") for it in items):
         return False
-    return _enqueue_run({"batch_id": batch_id, "only": None})
+    return _enqueue_run({"batch_id": batch_id, "only": None})[0]
 
 
 def start_batch(batch_id: str, force: bool = False) -> tuple[bool, str | None]:
@@ -224,7 +234,7 @@ def start_batch(batch_id: str, force: bool = False) -> tuple[bool, str | None]:
     items = _deps["list_batch_items_fn"](batch_id) or []
     if not any(it.get("history_id") for it in items):
         return False, "no_durable_results"
-    return _enqueue_run({"batch_id": batch_id, "only": None, "force": force}), None
+    return _enqueue_run({"batch_id": batch_id, "only": None, "force": force})
 
 
 def retry_item(history_id: str) -> tuple[bool, str | None]:
@@ -235,20 +245,22 @@ def retry_item(history_id: str) -> tuple[bool, str | None]:
     item = _deps["find_item_by_history_fn"](history_id)
     if item is None:
         return False, "not_found"
-    return _enqueue_run({"batch_id": item.get("batch_id") or "legacy", "only": history_id}), None
+    return _enqueue_run({"batch_id": item.get("batch_id") or "legacy", "only": history_id})
 
 
-def _enqueue_run(run: dict) -> bool:
+def _enqueue_run(run: dict) -> tuple[bool, str | None]:
     global _task
     with _lock:
+        if _phase.get("error") == "swap_back_failed":
+            return False, "swap_back_failed"
         if any(r["batch_id"] == run["batch_id"] and r.get("only") == run.get("only") for r in _runs):
-            return False
+            return False, "model_busy"
         if _phase["phase"] in ACTIVE_PHASES and _phase.get("batch_id") == run["batch_id"] and not run.get("only"):
-            return False
+            return False, "model_busy"
         _runs.append(run)
     if _task is None or _task.done():
         _task = asyncio.get_running_loop().create_task(_run_loop())
-    return True
+    return True, None
 
 
 async def _run_loop() -> None:
@@ -264,9 +276,10 @@ async def _run_loop() -> None:
             await _run_one(run)
         except Exception:
             logger.exception("Summary run failed unexpectedly for %s", run.get("batch_id"))
-            restored = await _restore_asr()
-            _deps["set_gate_fn"](not restored)
-            _set_phase(phase="failed", error="internal_error")
+            _set_phase(phase="failed", batch_id=run["batch_id"], error="internal_error")
+        # Keep already accepted requests pending until boot restores ASR.
+        while _runs and state()["error"] == "swap_back_failed":
+            await asyncio.sleep(1)
 
 
 async def _run_one(run: dict) -> None:
@@ -282,35 +295,33 @@ async def _run_one(run: dict) -> None:
         return
     _set_phase(phase="swapping_in", batch_id=run["batch_id"], model=model, done=0, total=len(targets), error=None)
     try:
-        await asyncio.to_thread(_deps["swap_in_fn"], model_path)
+        acquired = await asyncio.to_thread(_deps["swap_in_fn"], model_path)
     except Exception:
         logger.exception("Summary swap-in failed for batch %s", run["batch_id"])
-        await _restore_asr()
-        _set_phase(phase="failed", error="swap_in_failed")
-        return
-    _deps["set_gate_fn"](True)
-    _set_phase(phase="summarizing")
-    system_prompt = cfg.get("summary_prompt")
-    for item in targets:
-        await _summarize_one(item, model, system_prompt)
-        with _lock:
-            _phase["done"] += 1
-        _persist()
+        error = "swap_in_failed"
+    else:
+        if not acquired:
+            _set_phase(phase="failed", error="model_busy")
+            return
+        error = None
+        try:
+            _set_phase(phase="summarizing")
+            for item in targets:
+                await _summarize_one(item, model, cfg.get("summary_prompt"))
+                with _lock:
+                    _phase["done"] += 1
+                _persist()
+        except Exception:
+            logger.exception("Summary processing failed for batch %s", run["batch_id"])
+            error = "internal_error"
+
     _set_phase(phase="swapping_back")
-    restored = await _restore_asr()
-    _deps["set_gate_fn"](not restored)
-    _set_phase(phase="finished" if restored else "failed",
-               error=None if restored else "swap_back_failed")
-
-
-async def _restore_asr() -> bool:
-    assert _deps is not None
     try:
         await asyncio.to_thread(_deps["swap_out_fn"])
-        return True
     except Exception:
-        logger.exception("Swap back to ASR failed; transcription stays gated until boot retry")
-        return False
+        logger.exception("ASR restore failed; boot retry required")
+        error = "swap_back_failed"
+    _set_phase(phase="failed" if error else "finished", error=error)
 
 
 async def _summarize_one(item: dict, model: str, system_prompt: str | None = None) -> None:
@@ -324,7 +335,8 @@ async def _summarize_one(item: dict, model: str, system_prompt: str | None = Non
         raw = await _deps["llm_call_fn"](record.get("text") or "", record.get("title") or "", system_prompt)
         parsed = parse_summary(raw)
     except ValueError as e:
-        _deps["set_item_summary_fn"](item["id"], "failed", str(e) or "summary_parse")
+        code = "summary_call" if str(e) == "summary_call" else "summary_parse"
+        _deps["set_item_summary_fn"](item["id"], "failed", code)
         return
     except Exception:
         logger.exception("Summary call failed for history %s", hid)
@@ -332,7 +344,8 @@ async def _summarize_one(item: dict, model: str, system_prompt: str | None = Non
         return
     summary = {**parsed, "model": model, "generated_at": _now_iso(), "state": "done"}
     try:
-        _deps["save_summary_fn"](hid, summary)
+        if _deps["save_summary_fn"](hid, summary) is None:
+            raise RuntimeError("summary not persisted")
     except Exception:
         logger.exception("Could not persist summary for history %s", hid)
         _deps["set_item_summary_fn"](item["id"], "failed", "summary_save")
@@ -376,6 +389,6 @@ async def summarize_item(req: dict = Body(default={})):
         return JSONResponse({"error": "bad_request", "detail": "history_id is required"}, status_code=422)
     ok, error = retry_item(hid)
     if not ok:
-        status = 404 if error == "not_found" else 422
+        status = {"not_found": 404, "summary_model_unset": 422}.get(error, 409)
         return JSONResponse({"error": error}, status_code=status)
     return {"ok": True, "queued": True, "state": state()}
