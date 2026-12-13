@@ -4,7 +4,7 @@
 
 Qwen3-ASR-Ts GUI is a Windows graphical interface for the Qwen3-ASR model. Use it to transcribe interviews, subtitle videos or process a folder of meeting recordings.
 
-The app runs Qwen3-ASR-1.7B through llama.cpp. Once the models and dependencies are in place, transcription, alignment and optional summaries run locally.
+By default, the app runs `Qwen3-ASR-1.7B-Q8_0` (Q8 quantization) through llama.cpp. Once the models and dependencies are in place, transcription, alignment and optional summaries run locally.
 
 [Setup](#start) · [First transcript](#first) · [Folder batches](#batch) · [Recovery](#recovery) · [Developer guide](#dev) · [API](#api)
 
