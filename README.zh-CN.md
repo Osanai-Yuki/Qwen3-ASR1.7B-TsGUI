@@ -1,8 +1,8 @@
-# Qwen3-ASR · 本地音视频转写
+# Qwen3-ASR-Ts GUI · 本地音视频转写
 
 [English](README.md) · **简体中文** · [更新日志](CHANGELOG.md)
 
-Qwen3-ASR 是一款在 Windows 本机运行的音视频转写工具。你可以用它整理采访录音、给视频制作字幕，也可以一次处理整个文件夹的会议录音。
+Qwen3-ASR-Ts GUI 是一款基于 Qwen3-ASR 模型的 Windows 图形界面应用。你可以用它整理采访录音、给视频制作字幕，也可以一次处理整个文件夹的会议录音。
 
 应用通过 llama.cpp 运行 Qwen3-ASR-1.7B。装好依赖和所需模型后，转写、时间戳对齐和会议总结都可以在本机完成。
 

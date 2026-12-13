@@ -1,8 +1,10 @@
-# Qwen3-ASR · Local audio and video transcription
+# Qwen3-ASR-Ts GUI · Local audio and video transcription
 
 **English** · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md)
 
-Transcribe an interview, subtitle a video, or process a folder of meeting recordings on Windows. The app runs Qwen3-ASR-1.7B through llama.cpp. Once the models and dependencies are in place, transcription, alignment and optional summaries run locally.
+Qwen3-ASR-Ts GUI is a Windows graphical interface for the Qwen3-ASR model. Use it to transcribe interviews, subtitle videos or process a folder of meeting recordings.
+
+The app runs Qwen3-ASR-1.7B through llama.cpp. Once the models and dependencies are in place, transcription, alignment and optional summaries run locally.
 
 [Setup](#start) · [First transcript](#first) · [Folder batches](#batch) · [Recovery](#recovery) · [Developer guide](#dev) · [API](#api)
 
